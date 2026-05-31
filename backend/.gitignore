@@ -1,0 +1,12 @@
+# -- venv artifacts at backend/ root (from a local Windows venv) --
+# The actual application lives in ./attentio_django_backend/ - tracked normally.
+Include/
+Lib/
+Scripts/
+include/
+lib/
+share/
+pyvenv.cfg
+activate
+*.pyc
+__pycache__/

@@ -1,0 +1,403 @@
+# Соглашения для всех долгоживущих сервисов:
+#   restart: unless-stopped - контейнер автоматически перезапускается при падении,
+#                              останавливается только по `docker compose down`.
+#   deploy.resources.limits - ограничивают RAM/CPU, чтобы зависший сервис
+#                              не положил весь хост. Значения подобраны для разраба под ноут с ~16 ГБ RAM.
+#
+# Одноразовые init-контейнеры (cassandra-init, minio-init) используют
+# restart: "no" и без лимитов ресурсов - они завершаются после инициализации.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-attentio}
+      POSTGRES_USER: ${POSTGRES_USER:-attentio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD обязателен - см. .env.example}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.5"
+
+  cassandra:
+    image: cassandra:5.0
+    restart: unless-stopped
+    environment:
+      CASSANDRA_CLUSTER_NAME: attentio
+      # Heap: 512M - здоровый минимум для Cassandra 5.0. С прежними 256M
+      # резидентная память доходила до ~780МБ (off-heap memtables, bloom-фильтры,
+      # page cache), это уже 76% от лимита контейнера в 1G ещё до нагрузки.
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+    ports:
+      - "9042:9042"
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE CLUSTER' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          # Поднял с 1g - off-heap + heap + OS page cache при любой заметной
+          # записи переваливают за 1G, что приводит к OOM kill.
+          memory: 1536m
+          cpus: "1.5"
+
+  cassandra-init:
+    image: cassandra:5.0
+    depends_on:
+      cassandra:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: >
+      /bin/bash -c "
+      echo 'Создаём keyspace и таблицы...';
+      cqlsh cassandra 9042 -e \"
+        CREATE KEYSPACE IF NOT EXISTS $${CASSANDRA_KEYSPACE}
+        WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.content_likes (
+          content_type TEXT,
+          object_id INT,
+          user_id INT,
+          created_at TIMESTAMP,
+          PRIMARY KEY ((content_type, object_id), user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.user_likes (
+          user_id INT,
+          created_at TIMESTAMP,
+          content_type TEXT,
+          object_id INT,
+          PRIMARY KEY ((user_id), created_at, content_type, object_id)
+        ) WITH CLUSTERING ORDER BY (created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.content_comments (
+          content_type TEXT,
+          object_id INT,
+          comment_id TIMEUUID,
+          author_id INT,
+          text TEXT,
+          created_at TIMESTAMP,
+          PRIMARY KEY ((content_type, object_id), created_at, comment_id)
+        ) WITH CLUSTERING ORDER BY (created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.content_comments_by_id (
+          comment_id TIMEUUID PRIMARY KEY,
+          content_type TEXT,
+          object_id INT,
+          author_id INT,
+          text TEXT,
+          created_at TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.user_saved (
+          user_id INT,
+          created_at TIMESTAMP,
+          content_type TEXT,
+          object_id INT,
+          PRIMARY KEY ((user_id), created_at, content_type, object_id)
+        ) WITH CLUSTERING ORDER BY (created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.content_saved (
+          content_type TEXT,
+          object_id INT,
+          user_id INT,
+          created_at TIMESTAMP,
+          PRIMARY KEY ((content_type, object_id), user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS $${CASSANDRA_KEYSPACE}.content_views (
+          content_type TEXT,
+          object_id INT,
+          viewer_id TEXT,
+          viewed_at TIMESTAMP,
+          PRIMARY KEY ((content_type, object_id, viewer_id), viewed_at)
+        ) WITH CLUSTERING ORDER BY (viewed_at DESC)
+          AND default_time_to_live = 86400;
+      \";
+      echo 'Схема Cassandra успешно инициализирована.';
+      "
+    environment:
+      CASSANDRA_KEYSPACE: ${CASSANDRA_KEYSPACE:-attentio}
+
+  # Для прода: смонтировать TLS-сертификаты в /root/.minio/certs и убрать
+  # проксирование бакета по plain HTTP. См. документацию MinIO, раздел TLS.
+  minio:
+    image: minio/minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD обязателен - см. .env.example}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.0"
+
+  minio-init:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set myminio http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD};
+      mc mb --ignore-existing myminio/$${MINIO_BUCKET_NAME};
+      echo 'Бакет создан с PRIVATE-доступом (без анонимных загрузок).';
+      echo 'Все медиа-URL подписываются бэкендом, срок действия - 1 час.';
+      exit 0;
+      "
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD обязателен - см. .env.example}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-attentio-media}
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-attentio}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:?RABBITMQ_PASS обязателен - см. .env.example}
+    ports:
+      - "5672:5672"     # AMQP
+      - "15672:15672"   # Management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.0"
+
+  # Локальный SMTP-приёмник для разработки:, показывает письма в web-UI на http://localhost:8025.
+  # Для прода - поменять EMAIL_HOST на реального SMTP-провайдера (Mailgun, SendGrid, SES и т.п.) и убрать этот сервис.
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+      MP_MAX_MESSAGES: "500"
+    ports:
+      - "1025:1025"   # SMTP
+      - "8025:8025"   # веб-интерфейс
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8025/api/v1/info"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.3"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.5"
+
+  backend:
+    build:
+      context: ./backend/attentio_django_backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment: &backend-env
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY обязателен - см. .env.example}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,backend,web}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-attentio}
+      POSTGRES_USER: ${POSTGRES_USER:-attentio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD обязателен - см. .env.example}
+      CORS_ALLOW_ALL_ORIGINS: ${CORS_ALLOW_ALL_ORIGINS:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8080,http://localhost:18080}
+      # MinIO / S3
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-attentio-media}
+      MINIO_EXTERNAL_ENDPOINT: http://localhost:9000
+      # Cassandra
+      CASSANDRA_HOST: cassandra
+      CASSANDRA_PORT: "9042"
+      CASSANDRA_KEYSPACE: ${CASSANDRA_KEYSPACE:-attentio}
+      # Celery
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-attentio}:${RABBITMQ_PASS}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      # Email - в разработке идёт в локальный Mailpit. UI на :8025.
+      EMAIL_HOST: ${EMAIL_HOST:-mailpit}
+      EMAIL_PORT: ${EMAIL_PORT:-1025}
+      EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
+      EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
+      EMAIL_USE_TLS: ${EMAIL_USE_TLS:-False}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-noreply@attentio.app}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:18080}
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    expose:
+      - "8000"
+    healthcheck:
+      # Использует новый liveness-эндпоинт.
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/health/', timeout=3).status==200 else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "2.0"
+
+  celery-worker:
+    build:
+      context: ./backend/attentio_django_backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment: *backend-env
+    # Переопределяем entrypoint: аргументы передаются как command, entrypoint их подхватывает и exec'ит
+    command: ["celery", "-A", "attentio_django_backend", "worker", "--loglevel=info", "--concurrency=2", "--queues=celery", "--max-tasks-per-child=50"]
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        # Обработка видео (FFmpeg + ML) сильно грузит CPU - даём запас.
+        limits:
+          memory: 2g
+          cpus: "2.5"
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_ORIGIN: ""
+    restart: unless-stopped
+    ports:
+      # 8080 часто занят Apache/XAMPP - по умолчанию 18080
+      - "${WEB_PORT:-18080}:80"
+    volumes:
+      - media_data:/var/www/media:ro
+    depends_on:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.5"
+
+  # Сервис бэкапа - запускается вручную или по cron хоста (profile: backup).
+  # Использование:
+  #   docker compose --profile backup run --rm backup
+  #
+  # Дампит:
+  #   - PostgreSQL: сжатый pg_dump
+  #   - Cassandra:  nodetool snapshot + tarball
+  #   - MinIO:      mc mirror
+  #
+  # Результат складывается в volume backups_data (вне основных контейнеров).
+  backup:
+    image: alpine:3.20
+    profiles: ["backup"]
+    depends_on:
+      - db
+      - cassandra
+      - minio
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: ${POSTGRES_DB:-attentio}
+      POSTGRES_USER: ${POSTGRES_USER:-attentio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD обязателен - см. .env.example}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD обязателен - см. .env.example}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-attentio-media}
+      # Если задан, бэкапы симметрично шифруются AES-256 (GPG).
+      # Лежит в env var, а не в docker-compose, чтобы ключ не попал в git.
+      # В проде хранить в секрет-менеджере.
+      BACKUP_ENCRYPT_PASSPHRASE: ${BACKUP_ENCRYPT_PASSPHRASE:-}
+    volumes:
+      - backups_data:/backups
+      - ./backend/attentio_django_backend/scripts:/scripts:ro
+    entrypoint: ["/bin/sh", "/scripts/backup.sh"]
+
+volumes:
+  postgres_data:
+  media_data:
+  minio_data:
+  cassandra_data:
+  rabbitmq_data:
+  redis_data:
+  backups_data:

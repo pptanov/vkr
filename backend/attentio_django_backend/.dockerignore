@@ -1,0 +1,29 @@
+# -- Heavy directories (training data, local media, caches) --
+ml/videos/
+ml/__pycache__/
+media/
+staticfiles/
+
+# -- Python artifacts --
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# -- Dev / IDE --
+.git/
+.venv/
+.env
+.env.*
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# -- OS --
+Thumbs.db
+.DS_Store

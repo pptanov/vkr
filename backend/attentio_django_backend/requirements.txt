@@ -1,0 +1,22 @@
+Django>=6.0,<7
+djangorestframework>=3.15
+djangorestframework-simplejwt>=5.3
+drf-spectacular>=0.27
+django-cors-headers>=4.3
+psycopg2-binary>=2.9
+Pillow>=10.0
+gunicorn>=22.0
+celery>=5.4
+redis>=5.0
+whitenoise>=6.7
+django-storages[s3]>=1.14
+cassandra-driver>=3.29
+scikit-learn>=1.4
+joblib>=1.3
+librosa>=0.10
+opencv-python-headless>=4.9
+# Security:
+#   django-axes - per-account login lockout (defense against distributed brute-force)
+#   requests    - HTTP client used by the HIBP pwned-password validator
+django-axes>=6.5
+requests>=2.32

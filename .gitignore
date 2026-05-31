@@ -1,0 +1,51 @@
+# бэкапы
+*.backup_*
+frontend/src.backup_*/
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+.env.example
+.env.example.*
+
+# ml-датасеты (слишком тяжёлые для git)
+backend/attentio_django_backend/ml/videos/
+backend/attentio_django_backend/ml/dataset.csv
+backend/attentio_django_backend/media/
+backend/attentio_django_backend/staticfiles/
+
+# node
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+npm-debug.log*
+
+# редакторы / ide
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# os
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# docker
+*.pid
+
+# артефакты сборки
+*.tsbuildinfo
+
+# тестирование
+lighthouse/
+
+# кол-во строк кода
+.VSCodeCounter/

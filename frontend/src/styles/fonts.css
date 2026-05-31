@@ -1,0 +1,10 @@
+﻿/* Локальные шрифты - self-hosted через @fontsource, никаких внешних CDN и проблем с CSP.
+   Грузим только реально используемые веса, чтобы не тащить лишние woff2.
+   Inter - body, два веса: regular и bold.
+   Space Grotesk - display-заголовки только bold.
+   JetBrains Mono - акценты, только regular. */
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/600.css";
+@import "@fontsource/inter/700.css";
+@import "@fontsource/space-grotesk/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
